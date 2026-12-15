@@ -51,8 +51,22 @@ static const u32 PCI_IDS[] = {
         0x64a0,
         0x64b0,
 
-        /* BMG */
-        0xe20b
+        /* BMG G21 */
+        0xe202,
+        0xe209,
+        0xe20b,
+        0xe20c,
+        0xe20d,
+        0xe210,
+        0xe211,
+        0xe212,
+        0xe216,
+
+        /* BMG G31 */
+        0xe220,
+        0xe221,
+        0xe222,
+        0xe223,
 };
 static constexpr int NUM_PCI_IDS = sizeof(PCI_IDS) / sizeof(u32);
 
