@@ -382,15 +382,16 @@ static bool query(Device_Info *device_info) {
     int sysfs_dir_fd = open_sysfs_dir(device_info->fd);
     if (sysfs_dir_fd < 0) {
         WARN("Failed to open the sysfs dir.\n");
-        return -1;
+        return false;
     }
+    close(sysfs_dir_fd);
 
     /* Get the size that we need to allocate */
     struct drm_xe_device_query dq = {};
     dq.query = DRM_XE_DEVICE_QUERY_CONFIG;
     if(ioctl_do(device_info->fd, DRM_IOCTL_XE_DEVICE_QUERY, &dq)) {
         WARN("Failed to get the size of the device config! Aborting. (errno = {})\n", errno);
-        return -1;
+        return false;
     }
 
     /* Fill in qc */
@@ -399,7 +400,7 @@ static bool query(Device_Info *device_info) {
     if(ioctl_do(device_info->fd, DRM_IOCTL_XE_DEVICE_QUERY, &dq)) {
         WARN("Failed to get the device config! Aborting. (errno = {})\n", errno);
         free(qc);
-        return -1;
+        return false;
     }
 
     INFO("Device ID and revision: {:#x}\n", qc->info[DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID]);
@@ -418,10 +419,9 @@ static bool query(Device_Info *device_info) {
     }
     if (device_info->graphics_ver == 0) {
         WARN("Your device (PCI ID {:#x}) isn't supported.\n", device_info->id);
-        return -1;
+        return false;
     }
 
-    close(sysfs_dir_fd);
     return true;
 }
 
