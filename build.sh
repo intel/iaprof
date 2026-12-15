@@ -32,7 +32,8 @@ ${BPFTOOL} btf dump file /sys/kernel/btf/vmlinux format c > build/generated_head
 ${BPFTOOL} btf dump file /sys/kernel/btf/xe      format c > build/generated_headers/xe.h      || exit $?
 
 BPF_CFLAGS="-Wall -Werror -Wno-missing-declarations -g -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -target bpf -D__TARGET_ARCH_x86 -Wno-pass-failed"
-BPF_INC="-Ibuild/generated_headers -Ideps/install/libbpf/include"
+# -target bpf doesn't search the multiarch include dir
+BPF_INC="-Ibuild/generated_headers -Ideps/install/libbpf/include -idirafter /usr/include/$(uname -m)-linux-gnu"
 BPF_OPT="-O2"
 
 if [[ "${DEBUG}" == "yes" ]]; then
