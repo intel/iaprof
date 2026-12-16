@@ -46,7 +46,14 @@ void EU_Stall_Collector::eustall_thread(EU_Stall_Collector &eustall_collector) {
 
                 ssize_t len = read(eustall_fd, buff, sizeof(buff));
                 if (len < 0) {
-                    WARN("Failed to read EU stall samples. (errno = {})\n", errno);
+                    if (errno == EIO) {
+                        /* The xe driver returns EIO once each time the hardware drops
+                           samples because an EU stall buffer filled up. The next read
+                           returns the remaining data. */
+                        eustall_collector.data_drops += 1;
+                    } else {
+                        WARN("Failed to read EU stall samples. (errno = {})\n", errno);
+                    }
                     continue;
                 }
 
@@ -67,6 +74,9 @@ EU_Stall_Collector::~EU_Stall_Collector() {
     INFO("matched: {} unmatched: {}\n", this->matched, this->unmatched);
     write(this->thread_stop_pipe[1], "stop", 4);
     this->thr.join();
+    if (this->data_drops > 0) {
+        WARN("The GPU dropped EU stall samples {} time(s) because its sample buffer filled up.\n", this->data_drops);
+    }
 }
 
 bool EU_Stall_Collector::handle_sample(const EU_Stall_Sample &sample) {
