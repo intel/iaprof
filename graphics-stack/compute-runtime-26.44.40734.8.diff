@@ -1,0 +1,351 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 287eb1ac..bf0ca4c4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -78,6 +78,9 @@ endif()
+ 
+ include(GNUInstallDirs)
+ 
++option(NEO_ENABLE_USDT_PROBES "Emit USDT (SystemTap/DTrace) probes from the Level Zero command list. Linux only. Requires the dtrace wrapper from systemtap-sdt-dev and sys/sdt.h." OFF)
++option(NEO_ENABLE_KERNEL_DEBUG_INFO "Compile both built-in and runtime user kernels with debug info." OFF)
++
+ if(USE_SANITIZE_UB AND WIN32)
+   add_definitions(-D_ITERATOR_DEBUG_LEVEL=0)
+   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Xlinker /NODEFAULTLIB:clang_rt.ubsan_standalone_cxx-x86_64.lib")
+diff --git a/level_zero/core/source/cmdlist/CMakeLists.txt b/level_zero/core/source/cmdlist/CMakeLists.txt
+index 280afe64..a11b8745 100644
+--- a/level_zero/core/source/cmdlist/CMakeLists.txt
++++ b/level_zero/core/source/cmdlist/CMakeLists.txt
+@@ -15,6 +15,8 @@ target_sources(${L0_STATIC_LIB_NAME}
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_hw_immediate.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_hw_immediate.inl
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_launch_params.h
++               ${CMAKE_CURRENT_SOURCE_DIR}/launch_kernel_probe.cpp
++               ${CMAKE_CURRENT_SOURCE_DIR}/launch_kernel_probe.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_memory_copy_params.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_signal_event_parameters.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmdlist_wait_event_parameters.h
+diff --git a/level_zero/core/source/cmdlist/cmdlist_hw_xehp_and_later.inl b/level_zero/core/source/cmdlist/cmdlist_hw_xehp_and_later.inl
+index 31c35c80..cef7c1f6 100644
+--- a/level_zero/core/source/cmdlist/cmdlist_hw_xehp_and_later.inl
++++ b/level_zero/core/source/cmdlist/cmdlist_hw_xehp_and_later.inl
+@@ -19,6 +19,7 @@
+ #include "shared/source/utilities/tag_allocator.h"
+ 
+ #include "level_zero/core/source/cmdlist/cmdlist_hw.h"
++#include "level_zero/core/source/cmdlist/launch_kernel_probe.h"
+ #include "level_zero/core/source/device/device.h"
+ #include "level_zero/core/source/driver/driver_handle.h"
+ #include "level_zero/core/source/event/event.h"
+@@ -306,6 +307,8 @@ ze_result_t CommandListCoreFamily<gfxCoreFamily>::appendLaunchKernelWithParams(K
+         appendEventForProfilingAllWalkers(compactEvent, nullptr, launchParams.outListCommands, true, true, launchParams.omitAddingEventResidency, false);
+     }
+ 
++    emitLaunchKernelProbe(kernel, device);
++
+     bool inOrderExecSignalRequired = false;
+     bool inOrderNonWalkerSignalling = false;
+     bool isCounterBasedEvent = false;
+diff --git a/level_zero/core/source/cmdlist/launch_kernel_probe.cpp b/level_zero/core/source/cmdlist/launch_kernel_probe.cpp
+new file mode 100644
+index 00000000..132da2c7
+--- /dev/null
++++ b/level_zero/core/source/cmdlist/launch_kernel_probe.cpp
+@@ -0,0 +1,52 @@
++/*
++ * Copyright (C) 2025 Intel Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ */
++
++#include "level_zero/core/source/cmdlist/launch_kernel_probe.h"
++
++#include "shared/source/device/device.h"
++#include "shared/source/helpers/usdt_probes.h"
++#include "shared/source/kernel/kernel_descriptor.h"
++#include "shared/source/memory_manager/gfx_partition.h"
++#include "shared/source/memory_manager/graphics_allocation.h"
++#include "shared/source/memory_manager/memory_manager.h"
++
++#include "level_zero/core/source/device/device.h"
++#include "level_zero/core/source/kernel/kernel.h"
++#include "level_zero/core/source/module/module_imp.h"
++
++namespace L0 {
++
++void emitLaunchKernelProbe(Kernel *kernel, Device *device) {
++    if (!LEVEL_ZERO_LAUNCH_KERNEL_ENABLED()) {
++        return;
++    }
++
++    auto module = static_cast<ModuleImp *>(kernel->getModule());
++    auto isaAllocation = kernel->getIsaAllocation();
++    if (module == nullptr || isaAllocation == nullptr) {
++        return;
++    }
++
++    const uint64_t kernelStart = isaAllocation->getGpuAddress() + kernel->getIsaOffsetInParentAllocation();
++    const uint64_t kernelSize = kernel->getImmutableData()->getIsaSize();
++    const auto &kernelName = kernel->getKernelDescriptor().kernelMetadata.kernelName;
++
++    auto *neoDevice = device->getNEODevice();
++    const uint64_t iba = neoDevice->getMemoryManager()
++                             ->getGfxPartition(neoDevice->getRootDeviceIndex())
++                             ->getHeapBase(NEO::HeapIndex::heapInternalDeviceMemory);
++
++    LEVEL_ZERO_LAUNCH_KERNEL(iba,
++                             kernelStart,
++                             kernelSize,
++                             reinterpret_cast<uintptr_t>(kernelName.c_str()),
++                             module->getModuleDebugHash(),
++                             reinterpret_cast<uintptr_t>(module->getModuleDebugElfPtr()),
++                             static_cast<uint64_t>(module->getModuleDebugElfSize()));
++}
++
++} // namespace L0
+diff --git a/level_zero/core/source/cmdlist/launch_kernel_probe.h b/level_zero/core/source/cmdlist/launch_kernel_probe.h
+new file mode 100644
+index 00000000..df53fd9d
+--- /dev/null
++++ b/level_zero/core/source/cmdlist/launch_kernel_probe.h
+@@ -0,0 +1,15 @@
++/*
++ * Copyright (C) 2025 Intel Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ */
++
++#pragma once
++
++namespace L0 {
++struct Device;
++struct Kernel;
++
++void emitLaunchKernelProbe(Kernel *kernel, Device *device);
++} // namespace L0
+diff --git a/level_zero/core/source/module/module_imp.cpp b/level_zero/core/source/module/module_imp.cpp
+index b2ed3cc3..756447e1 100644
+--- a/level_zero/core/source/module/module_imp.cpp
++++ b/level_zero/core/source/module/module_imp.cpp
+@@ -35,6 +35,7 @@
+ #include "shared/source/helpers/constants.h"
+ #include "shared/source/helpers/file_io.h"
+ #include "shared/source/helpers/gfx_core_helper.h"
++#include "shared/source/helpers/hash.h"
+ #include "shared/source/helpers/hw_info.h"
+ #include "shared/source/helpers/kernel_helpers.h"
+ #include "shared/source/helpers/string.h"
+@@ -809,9 +810,26 @@ ze_result_t ModuleImp::initialize(const ze_module_desc_t *desc, NEO::Device *neo
+     if (linkageSuccessful == false) {
+         result = ZE_RESULT_ERROR_MODULE_LINK_FAILURE;
+     }
++#ifdef NEO_HAVE_USDT
++    else if (this->isZebinBinary) {
++        if (this->translationUnit->debugDataSize == 0) {
++            createDebugZebin();
++        }
++        this->moduleDebugHash = NEO::Hash::hash(this->translationUnit->debugData.get(),
++                                                this->translationUnit->debugDataSize);
++    }
++#endif
+     return result;
+ }
+ 
++const char *ModuleImp::getModuleDebugElfPtr() const {
++    return this->translationUnit->debugData.get();
++}
++
++size_t ModuleImp::getModuleDebugElfSize() const {
++    return this->translationUnit->debugDataSize;
++}
++
+ void ModuleImp::transferIsaSegmentsToAllocation(NEO::Device *neoDevice, const NEO::Linker::PatchableSegments *isaSegmentsForPatching) {
+     const auto &productHelper = neoDevice->getProductHelper();
+     auto &rootDeviceEnvironment = neoDevice->getRootDeviceEnvironment();
+@@ -1008,6 +1026,10 @@ inline ze_result_t ModuleImp::initializeTranslationUnit(const ze_module_desc_t *
+                 NEO::CompilerOptions::concatenateAppend(buildOptions, NEO::debugManager.flags.InjectApiBuildOptions.get());
+             }
+ 
++#ifdef NEO_ENABLE_KERNEL_DEBUG_INFO
++            NEO::CompilerOptions::concatenateAppend(buildOptions, "-g");
++#endif
++
+             if (NEO::debugManager.flags.EnableDivergentBarrierHandling.get()) {
+                 NEO::CompilerOptions::concatenateAppend(internalBuildOptions, NEO::CompilerOptions::enableDivergentBarriers);
+             }
+diff --git a/level_zero/core/source/module/module_imp.h b/level_zero/core/source/module/module_imp.h
+index dd73d99d..2a9cd177 100644
+--- a/level_zero/core/source/module/module_imp.h
++++ b/level_zero/core/source/module/module_imp.h
+@@ -232,6 +232,10 @@ struct ModuleImp : public Module {
+         return false;
+     }
+ 
++    uint64_t getModuleDebugHash() const { return moduleDebugHash; }
++    const char *getModuleDebugElfPtr() const;
++    size_t getModuleDebugElfSize() const;
++
+   protected:
+     FORCE_NOINLINE void dumpKernelInfoToAubComments();
+     MOCKABLE_VIRTUAL ze_result_t initializeTranslationUnit(const ze_module_desc_t *desc, NEO::Device *neoDevice);
+@@ -288,6 +292,7 @@ struct ModuleImp : public Module {
+     uint32_t debugElfHandle = 0;
+     uint32_t profileFlags = 0;
+     uint64_t moduleLoadAddress = std::numeric_limits<uint64_t>::max();
++    uint64_t moduleDebugHash = 0;
+     size_t isaAllocationPageSize = 0;
+ 
+     NEO::Linker::PatchableSegments isaSegmentsForPatching;
+diff --git a/opencl/source/program/build.cpp b/opencl/source/program/build.cpp
+index 99e7ed86..40a1fc21 100644
+--- a/opencl/source/program/build.cpp
++++ b/opencl/source/program/build.cpp
+@@ -102,6 +102,12 @@ cl_int Program::build(
+                 NEO::CompilerOptions::concatenateAppend(internalOptions, NEO::debugManager.flags.InjectInternalBuildOptions.get());
+             }
+ 
++#ifdef NEO_ENABLE_KERNEL_DEBUG_INFO
++            if (!this->getIsBuiltIn()) {
++                NEO::CompilerOptions::concatenateAppend(options, "-g");
++            }
++#endif
++
+             inputArgs.apiOptions = ArrayRef<const char>(options.c_str(), options.length());
+             inputArgs.internalOptions = ArrayRef<const char>(internalOptions.c_str(), internalOptions.length());
+             inputArgs.specializedValues = this->specConstantsValues;
+diff --git a/shared/source/CMakeLists.txt b/shared/source/CMakeLists.txt
+index b1291dd8..07f33f78 100644
+--- a/shared/source/CMakeLists.txt
++++ b/shared/source/CMakeLists.txt
+@@ -76,10 +76,58 @@ function(generate_shared_lib LIB_NAME MOCKABLE)
+     endif()
+   endif()
+ 
++  if(NEO_HAVE_USDT_PROBES)
++    target_compile_definitions(${LIB_NAME} PUBLIC NEO_HAVE_USDT)
++  endif()
++
++  if(NEO_ENABLE_KERNEL_DEBUG_INFO)
++    target_compile_definitions(${LIB_NAME} PUBLIC NEO_ENABLE_KERNEL_DEBUG_INFO)
++  endif()
++
+ endfunction()
+ 
++# USDT probes via SystemTap's dtrace wrapper, Linux only, opt-in.
++# Generates probes_generated.{h,o} from probes.d; the .o is linked into the
++# shared lib so the probe semaphores and SDT notes end up in the final image.
++if(NEO_ENABLE_USDT_PROBES)
++  if(NOT UNIX)
++    message(FATAL_ERROR "NEO_ENABLE_USDT_PROBES is only supported on Linux.")
++  endif()
++  find_program(NEO_DTRACE_EXECUTABLE dtrace)
++  include(CheckIncludeFile)
++  check_include_file(sys/sdt.h NEO_HAVE_SYS_SDT_H)
++  if(NOT NEO_DTRACE_EXECUTABLE OR NOT NEO_HAVE_SYS_SDT_H)
++    message(FATAL_ERROR
++      "NEO_ENABLE_USDT_PROBES=ON but required tooling is missing "
++      "(dtrace=${NEO_DTRACE_EXECUTABLE}, sys/sdt.h=${NEO_HAVE_SYS_SDT_H}). "
++      "Install systemtap-sdt-dev (Debian/Ubuntu) or systemtap-sdt-devel (RHEL/Fedora).")
++  endif()
++  set(NEO_HAVE_USDT_PROBES TRUE)
++  set(NEO_USDT_PROBES_D ${CMAKE_CURRENT_SOURCE_DIR}/os_interface/linux/probes.d)
++  set(NEO_USDT_PROBES_GEN_DIR ${NEO_BUILD_DIR}/shared/source/os_interface/linux)
++  set(NEO_USDT_PROBES_GEN_H ${NEO_USDT_PROBES_GEN_DIR}/probes_generated.h)
++  set(NEO_USDT_PROBES_GEN_O ${NEO_USDT_PROBES_GEN_DIR}/probes_generated.o)
++  add_custom_command(
++    OUTPUT ${NEO_USDT_PROBES_GEN_H} ${NEO_USDT_PROBES_GEN_O}
++    COMMAND ${CMAKE_COMMAND} -E make_directory ${NEO_USDT_PROBES_GEN_DIR}
++    COMMAND ${NEO_DTRACE_EXECUTABLE} -h -s ${NEO_USDT_PROBES_D} -o ${NEO_USDT_PROBES_GEN_H}
++    COMMAND ${NEO_DTRACE_EXECUTABLE} -G -s ${NEO_USDT_PROBES_D} -o ${NEO_USDT_PROBES_GEN_O}
++    DEPENDS ${NEO_USDT_PROBES_D}
++    COMMENT "Generating USDT probes from probes.d"
++    VERBATIM
++  )
++  set_source_files_properties(
++    ${NEO_USDT_PROBES_GEN_H} ${NEO_USDT_PROBES_GEN_O}
++    PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE
++  )
++  message(STATUS "USDT probes enabled (${NEO_DTRACE_EXECUTABLE})")
++endif()
++
+ set(NEO_CORE_COMPILE_DEFS "")
+ set(CORE_SOURCES ${CORE_SRCS_COREX_ALL_BASE})
++if(NEO_HAVE_USDT_PROBES)
++  list(APPEND CORE_SOURCES ${NEO_USDT_PROBES_D} ${NEO_USDT_PROBES_GEN_H} ${NEO_USDT_PROBES_GEN_O})
++endif()
+ 
+ add_subdirectories()
+ 
+diff --git a/shared/source/built_ins/kernels/CMakeLists.txt b/shared/source/built_ins/kernels/CMakeLists.txt
+index b9b66bb3..ec0b190b 100644
+--- a/shared/source/built_ins/kernels/CMakeLists.txt
++++ b/shared/source/built_ins/kernels/CMakeLists.txt
+@@ -56,6 +56,9 @@ function(compile_builtin_with_prefix core_type platform_it builtin bits builtin_
+     list(APPEND __ocloc__options__ ${USE_INTRINSICS_WB_POLICY})
+   endif()
+   list(APPEND __ocloc__options__ "-cl-kernel-arg-info")
++  if(NEO_ENABLE_KERNEL_DEBUG_INFO)
++    list(APPEND __ocloc__options__ "-g")
++  endif()
+ 
+   add_custom_command(
+                      OUTPUT ${OUTPUT_FILE_SPV}
+@@ -106,6 +109,9 @@ function(generate_spirv builtin mode_prefix builtin_options is_wide)
+       set(KERNEL_OPTIONS ${KERNEL_TYPES})
+     endif()
+     set(KERNEL_OPTIONS "${KERNEL_OPTIONS} -cl-kernel-arg-info")
++    if(NEO_ENABLE_KERNEL_DEBUG_INFO)
++      set(KERNEL_OPTIONS "${KERNEL_OPTIONS} -g")
++    endif()
+ 
+     add_custom_command(
+                        OUTPUT ${OUTPUT_FILE_SPV}
+diff --git a/shared/source/helpers/usdt_probes.h b/shared/source/helpers/usdt_probes.h
+new file mode 100644
+index 00000000..1be9dcab
+--- /dev/null
++++ b/shared/source/helpers/usdt_probes.h
+@@ -0,0 +1,19 @@
++/*
++ * Copyright (C) 2025 Intel Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ */
++
++#pragma once
++
++#if defined(NEO_HAVE_USDT)
++#include "shared/source/os_interface/linux/probes_generated.h"
++#else
++namespace NEO {
++template <typename... Ts>
++constexpr inline void usdtProbeNoop(const Ts &...) {}
++} // namespace NEO
++#define LEVEL_ZERO_LAUNCH_KERNEL_ENABLED() 0
++#define LEVEL_ZERO_LAUNCH_KERNEL(...) ::NEO::usdtProbeNoop(__VA_ARGS__)
++#endif
+diff --git a/shared/source/os_interface/linux/probes.d b/shared/source/os_interface/linux/probes.d
+new file mode 100644
+index 00000000..eccb2590
+--- /dev/null
++++ b/shared/source/os_interface/linux/probes.d
+@@ -0,0 +1,16 @@
++/*
++ * Copyright (C) 2025 Intel Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ */
++
++provider level_zero {
++  probe launch_kernel(uint64_t iba,
++                      uint64_t kernelStart,
++                      uint64_t kernelSize,
++                      uintptr_t kernelName,
++                      uint64_t moduleDebugHash,
++                      uintptr_t moduleDebugElf,
++                      uint64_t moduleDebugElfSize);
++};
