@@ -70,48 +70,30 @@ do {                                            \
     }                                           \
 } while (0)
 
-#define ERR(_fmt, ...)                          \
-do {                                            \
-    std::scoped_lock lock(debug_print_mtx);     \
-    int _save_errno = errno;                    \
-    std::print(stderr, "{}ERROR{}: " _fmt,      \
-            isatty(2) ? "\e[0;31m" : "",        \
-            isatty(2) ? "\e[00m" : "",          \
-            ##__VA_ARGS__);                     \
-    fflush(stderr);                             \
-    if (_save_errno) { exit(_save_errno); }     \
-    exit(1);                                    \
+#define LOG_MSG_(_label, _color, _fmt, ...)                         \
+do {                                                                \
+    int _log_save_errno = errno;                                    \
+    std::scoped_lock _log_lock(debug_print_mtx);                    \
+    bool _log_tty = isatty(2);                                      \
+    errno = _log_save_errno;                                        \
+    std::print(stderr, "{}" _label "{}: " _fmt,                     \
+            _log_tty ? _color : "",                                 \
+            _log_tty ? "\e[00m" : "",                               \
+            ##__VA_ARGS__);                                         \
+    fflush(stderr);                                                 \
+    errno = _log_save_errno;                                        \
 } while (0)
 
-#define ERR_NOEXIT(_fmt, ...)                   \
-do {                                            \
-    std::scoped_lock lock(debug_print_mtx);     \
-    std::print(stderr, "{}ERROR{}: " _fmt,      \
-            isatty(2) ? "\e[0;31m" : "",        \
-            isatty(2) ? "\e[00m" : "",          \
-            ##__VA_ARGS__);                     \
-    fflush(stderr);                             \
+#define ERR(_fmt, ...)                                              \
+do {                                                                \
+    int _err_save_errno = errno;                                    \
+    LOG_MSG_("ERROR", "\e[0;31m", _fmt, ##__VA_ARGS__);             \
+    exit(_err_save_errno ? _err_save_errno : 1);                    \
 } while (0)
 
-#define WARN(_fmt, ...)                         \
-do {                                            \
-    std::scoped_lock lock(debug_print_mtx);     \
-    std::print(stderr, "{}WARNING{}: " _fmt,    \
-            isatty(2) ? "\e[0;33m" : "",        \
-            isatty(2) ? "\e[00m" : "",          \
-            ##__VA_ARGS__);                     \
-    fflush(stderr);                             \
-} while (0)
-
-#define INFO(_fmt, ...)                         \
-do {                                            \
-    std::scoped_lock lock(debug_print_mtx);     \
-    std::print(stderr, "{}INFO{}: " _fmt,       \
-            isatty(2) ? "\e[0;36m" : "",        \
-            isatty(2) ? "\e[00m" : "",          \
-            ##__VA_ARGS__);                     \
-    fflush(stderr);                             \
-} while (0)
+#define ERR_NOEXIT(_fmt, ...) LOG_MSG_("ERROR",   "\e[0;31m", _fmt, ##__VA_ARGS__)
+#define WARN(_fmt, ...)       LOG_MSG_("WARNING", "\e[0;33m", _fmt, ##__VA_ARGS__)
+#define INFO(_fmt, ...)       LOG_MSG_("INFO",    "\e[0;36m", _fmt, ##__VA_ARGS__)
 
 
 
