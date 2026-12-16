@@ -18,7 +18,8 @@ visualizations such as:
 2. [FlameScope](https://www.brendangregg.com/blog/2018-11-08/flamescope-pattern-recognition.html)-style subsecond-offset heatmaps
 
 The following Intel Xe-family hardware is supported on Linux:
-- Intel® Arc™ B-series graphics cards (Battlemage)
+- Intel® Arc™ B-series graphics cards (Battlemage G21, e.g. Arc B580)
+- Intel® Arc™ Pro B-series graphics cards (Battlemage G31, e.g. Arc Pro B70)
 - Intel® Core™ Ultra processors with Intel® Arc™ graphics (Lunar Lake)
 - Other Intel® Xe2-based devices (untested)
 
@@ -33,20 +34,47 @@ You will need Linux 6.15 or later, which includes [EU stall sampling support](ht
 [BTF type information](https://docs.kernel.org/bpf/btf.html) is required for both
 `vmlinux` and the xe driver. These are typically found at `/sys/kernel/btf/vmlinux`
 and `/sys/kernel/btf/xe` once the driver is loaded. If `/sys/kernel/btf/xe` is
-absent, your kernel may have been built without `CONFIG_DEBUG_INFO_BTF_MODULES=y`.
+absent, check that the xe driver is loaded (`lsmod | grep xe`). If it isn't, look
+for `nomodeset` in `/proc/cmdline`: it stops xe from loading, and the Ubuntu
+installer's "safe graphics" mode adds it. If xe is loaded and the file is still
+missing, your kernel may have been built without `CONFIG_DEBUG_INFO_BTF_MODULES=y`.
 
 
 ### Level Zero Runtime with USDT Probes
 
 `iaprof` uses [USDT probes](https://lwn.net/Articles/753601/) in `libze_intel_gpu`
-(the Intel GPU Level Zero runtime) to observe GPU kernel launches and collect kernel
-debug information. Standard NEO releases do not yet include these probes; until they
-are upstreamed, a patched build is required.
+(the Intel GPU Level Zero runtime, NEO) to observe GPU kernel launches and collect
+kernel debug information. Standard NEO releases do not yet include these probes;
+until they are upstreamed, a patched build is required.
 
-Patches against a supported NEO release are provided on the
-[Releases](https://github.com/intel/iaprof/releases) page.
+`graphics-stack/build.sh` builds a complete graphics stack for `iaprof`: IGC, the
+Level Zero loader, gmmlib, the OpenCL headers and ICD loader, the patched NEO, and
+the SYCL toolchain, all with frame pointers. Choose the NEO release with
+`NEO_VERSION`; the versions of the other components follow from it:
 
-> **Note:** Documentation for the specific NEO version and patch instructions is coming soon.
+| `NEO_VERSION` | IGC | Notes |
+|---|---|---|
+| `26.44.40734.8` (default) | v2.43.9 | Required for Arc Pro B-series (Battlemage G31) |
+| `25.18.33578.6` | v2.11.7 | Previous release; doesn't support Battlemage G31 |
+
+NEO only supports Battlemage G31 devices (e.g. Arc Pro B70) from 25.27.34303.5
+onward. The NEO patches are in `graphics-stack/compute-runtime-<version>.diff`.
+
+Install the extra build dependencies, then run the script (this takes a few hours,
+mostly building LLVM for IGC and SYCL):
+```
+sudo apt install systemtap-sdt-dev ninja-build flex bison python3-mako
+graphics-stack/build.sh                              # default NEO version
+NEO_VERSION=25.18.33578.6 graphics-stack/build.sh    # a specific NEO version
+```
+
+The stack is installed to `graphics-stack/install` (override with `PREFIX`). To use
+it, put it on your paths when building and running workloads:
+```
+export PATH=$PWD/graphics-stack/install/bin:$PATH
+export LD_LIBRARY_PATH=$PWD/graphics-stack/install/lib:$LD_LIBRARY_PATH
+export OCL_ICD_VENDORS=$PWD/graphics-stack/install/etc/OpenCL/vendors   # for OpenCL workloads
+```
 
 
 ### Frame Pointers
@@ -61,14 +89,18 @@ Add these flags to C/C++ compile commands:
 
 Work is in progress to have frame pointer support integrated into official graphics
 stack packages. In the meantime, you will need to rebuild relevant libraries from
-source with the flags above.
+source with the flags above. `graphics-stack/build.sh` (see above) does this for the
+Intel graphics stack.
 
 
 ## Building
 
-Install build dependencies:
+Install build dependencies (this list is complete for a fresh Ubuntu 26.04 install):
 ```
-sudo apt install libelf-dev clang llvm python3-mako cmake libzstd-dev
+sudo apt install git build-essential pkgconf cmake bc \
+    clang llvm llvm-dev python3-mako \
+    libelf-dev libcap-dev zlib1g-dev libzstd-dev liblzma-dev \
+    autoconf automake libtool autopoint flex bison gawk m4
 ```
 
 A Rust toolchain is also required. The recommended way to install one is via
@@ -147,6 +179,23 @@ conversion script for producing standard
 `flamegraph.pl` and other tools) can be found in `scripts/iaprof_to_stack_collapse.sh`.
 
 ## Troubleshooting / FAQ
+
+### My workload can't find the GPU, but `iaprof` can
+
+`iaprof` runs as root, but your workload needs permission to open
+`/dev/dri/renderD*`. If SYCL reports `No device of requested type available`, or
+`sycl-ls` lists no `level_zero:gpu` device, add yourself to the `render` group and
+log in again:
+
+```
+sudo usermod -aG render $USER
+```
+
+### `The GPU dropped EU stall samples N time(s)`
+
+The hardware's EU stall sample buffer filled up before `iaprof` read it, so some
+samples were lost. The profile is still valid, but it has fewer samples than it
+could have.
 
 ### Can I use iaprof as a continuous profiler?
 
