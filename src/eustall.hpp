@@ -78,6 +78,7 @@ class EU_Stall_Collector {
     u64         sample_period       = 1000;
     u64         matched             = 0;
     u64         unmatched           = 0;
+    u64         data_drops          = 0;
 
     ~EU_Stall_Collector();
 
